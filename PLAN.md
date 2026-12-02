@@ -10,7 +10,7 @@
 | Feature freeze | Senin, 7 Desember 2026 |
 | **Demo** | **Rabu, 9 Desember 2026** |
 | Luaran | Kode aplikasi (repo ini), laporan akhir, APK siap pakai |
-| Platform | Android, Kotlin + XML layout (View system), Android Studio |
+| Platform | Android, **Java** + XML layout (View system), Android Studio (Gradle pakai Kotlin DSL) |
 
 ---
 
@@ -119,13 +119,13 @@ flowchart LR
 
 ## 5. Arsitektur dan tech stack
 
-Stack: Kotlin + XML layout (View system) + `SensorManager`.
+Stack: **Java** + XML layout (View system) + `SensorManager`. File Gradle (`build.gradle.kts`) tetap memakai Kotlin DSL bawaan Android Studio; itu hanya konfigurasi build, tidak memengaruhi kode aplikasi.
 
 ```mermaid
 flowchart TB
     subgraph HP["Aplikasi Android"]
         UI["Activity/Fragment + XML layout<br/>(ViewBinding)"]
-        VM["ViewModel + Repository<br/>(Coroutines, LiveData/StateFlow)"]
+        VM["ViewModel + Repository<br/>(ExecutorService, LiveData)"]
         OPT["Optimizer<br/>(urutan + jam)"]
         TRIP["TripService<br/>(foreground service)"]
         DB["Room"]
@@ -150,14 +150,14 @@ flowchart TB
 | Kebutuhan | Library / layanan |
 |---|---|
 | UI | XML layout + ViewBinding, Material Components, RecyclerView |
-| Arsitektur | MVVM: `ViewModel`, Repository, Kotlin Coroutines |
+| Arsitektur | MVVM: `ViewModel` + `LiveData`, Repository. Kerja di background pakai `ExecutorService`; hasil dikirim ke UI dengan `LiveData.postValue()` |
 | Peta | `org.osmdroid:osmdroid-android` |
 | Lokasi | `com.google.android.gms:play-services-location` (FusedLocationProviderClient) |
 | Akselerometer | `SensorManager` + `Sensor.TYPE_ACCELEROMETER` |
 | Kamera | CameraX (`camera-camera2`, `camera-lifecycle`, `camera-view`) |
-| Database lokal | Room (`room-runtime`, `room-ktx`, compiler via KSP) |
-| HTTP | Retrofit + OkHttp + kotlinx.serialization / Gson |
-| LLM | **Firebase AI Logic** (Gemini Developer API), jadi tidak perlu backend dan API key tidak ditanam di APK. Kalau tidak sempat setup Firebase: Gemini REST API dengan key di `local.properties` → `BuildConfig` (key wajib dibatasi ke package + SHA-1 aplikasi) |
+| Database lokal | Room (`room-runtime` + `annotationProcessor` `room-compiler`). Query Room tidak boleh di main thread, jalankan lewat `ExecutorService` |
+| HTTP | Retrofit + OkHttp + `converter-gson`. Panggil dengan `call.enqueue(callback)` supaya otomatis di background |
+| LLM | **Firebase AI Logic** (Gemini Developer API), jadi tidak perlu backend dan API key tidak ditanam di APK. Dari Java pakai `GenerativeModelFutures.from(model)` yang mengembalikan `ListenableFuture`, lalu tangani hasilnya dengan `Futures.addCallback(...)`. Kalau tidak sempat setup Firebase: Gemini REST API dengan key di `local.properties` → `BuildConfig` (key wajib dibatasi ke package + SHA-1 aplikasi) |
 | Data tempat | Overpass API (tag `amenity`, `tourism`, `leisure`, `shop`) dan Nominatim untuk mencari alamat |
 | Waktu tempuh | OpenRouteService Matrix + Directions (free API key). Profil: `foot-walking`, `driving-car` |
 
@@ -252,17 +252,52 @@ Ini inti klaim judul, jadi **ditulis sendiri** dan **wajib diberi unit test**.
 5. Kalau tidak ada urutan yang valid, buang kandidat dengan `r_i` terendah, lalu ulangi dari langkah 1.
 6. **Replan** memanggil fungsi yang sama dengan `s` = posisi sekarang, `t0` = sekarang, `D` = sisa waktu. Spot yang sudah dikunjungi dibuang, spot terkunci wajib masuk.
 
-```kotlin
-data class Stop(val id: String, val dwellMin: Int, val openMin: Int, val closeMin: Int, val score: Double)
-data class ScheduledStop(val stop: Stop, val arriveMin: Int, val leaveMin: Int)
+```java
+// domain/optimizer/Stop.java
+public final class Stop {
+    public final String id;
+    public final int dwellMin;   // lama singgah (menit)
+    public final int openMin;    // jam buka, menit sejak 00.00
+    public final int closeMin;   // jam tutup, menit sejak 00.00
+    public final double score;   // skor relevansi dari LLM
+    public boolean locked;       // wajib masuk jadwal
 
-fun optimize(
-    stops: List<Stop>,
-    travel: Array<IntArray>,   // index 0 = titik awal, i+1 = stops[i]
-    startMin: Int,
-    budgetMin: Int
-): List<ScheduledStop>
+    public Stop(String id, int dwellMin, int openMin, int closeMin, double score) {
+        this.id = id; this.dwellMin = dwellMin;
+        this.openMin = openMin; this.closeMin = closeMin; this.score = score;
+    }
+}
+
+// domain/optimizer/ScheduledStop.java
+public final class ScheduledStop {
+    public final Stop stop;
+    public final int arriveMin;
+    public final int leaveMin;
+
+    public ScheduledStop(Stop stop, int arriveMin, int leaveMin) {
+        this.stop = stop; this.arriveMin = arriveMin; this.leaveMin = leaveMin;
+    }
+}
+
+// domain/optimizer/Optimizer.java
+public final class Optimizer {
+    /**
+     * @param stops     kandidat (n <= 7)
+     * @param travel    matriks waktu tempuh (menit); index 0 = titik awal, i+1 = stops.get(i)
+     * @param startMin  jam mulai, menit sejak 00.00
+     * @param budgetMin durasi total yang tersedia (menit)
+     * @return urutan terbaik beserta jam datang/pergi
+     */
+    public static List<ScheduledStop> optimize(List<Stop> stops, int[][] travel,
+                                               int startMin, int budgetMin) {
+        // 1. permutasi rekursif atas indeks 0..n-1
+        // 2. simulasikan waktu tiap urutan, hitung biaya + penalti
+        // 3. tidak ada yang valid -> buang skor terendah (kecuali locked), ulangi
+    }
+}
 ```
+
+Optimizer sengaja ditulis sebagai **Java murni tanpa dependensi Android**, jadi bisa diuji dengan JUnit biasa di `src/test` tanpa emulator.
 
 **Unit test minimal:**
 - Tiga titik segaris: urutannya harus A→B→C, bukan A→C→B.
@@ -281,10 +316,10 @@ app/src/main/java/com/pemmob/derive/
 │   ├── remote/         # OverpassApi, OrsApi, NominatimApi, GeminiClient
 │   └── repository/     # ItineraryRepository, PlaceRepository
 ├── domain/
-│   ├── optimizer/      # Optimizer.kt  (+ test di src/test)
-│   └── activity/       # ActivityClassifier.kt, StepDetector.kt
+│   ├── optimizer/      # Optimizer.java, Stop.java, ScheduledStop.java (+ OptimizerTest.java di src/test)
+│   └── activity/       # ActivityClassifier.java, StepDetector.java
 ├── service/
-│   └── TripService.kt  # foreground service: GPS + akselerometer + replan
+│   └── TripService.java  # foreground service: GPS + akselerometer + replan
 ├── ui/
 │   ├── input/          # InputActivity / Fragment
 │   ├── preview/        # PreviewActivity (peta + timeline)
